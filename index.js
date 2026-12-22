@@ -386,13 +386,21 @@ async function encodeSharp(ctx, image, options, signal) {
 
 async function encodeFallback(ctx, image, options, signal) {
   const target = targetFor(image, options)
-  // The store encoder can only be asked for a byte ceiling; without the bitrate
-  // stage the ceiling stays at the source size, so it is never asked to trade
-  // quality it was not told to trade.
-  const maxBytes = options.compressBitrate
+  // The store encoder takes a hard ceiling and a preferred target, both in
+  // encoded bytes. Without the bitrate stage the ceiling stays at the source
+  // size, so it is never asked to trade quality it was not told to trade.
+  const ceiling = options.compressBitrate
     ? Math.min(options.maxBytes, Math.max(1, image.bytes - 1))
     : Math.max(1, image.bytes)
-  const version = await ctx.attachments.readImageRequest(image, { width: target.width, height: target.height, maxBytes }, signal)
+  // DSH 0.3.0 (`ImageRequestTarget`) replaced `maxBytes` with a hard
+  // `maxImageBytes` plus the preferred `imageTargetBytes`; both are used at the
+  // same ceiling so a request version never exceeds the configured byte budget.
+  const version = await ctx.attachments.readImageRequest(image, {
+    width: target.width,
+    height: target.height,
+    maxImageBytes: ceiling,
+    imageTargetBytes: ceiling,
+  }, signal)
   if (version === undefined || !isPositiveInteger(version.bytes)) return undefined
   return {
     data: version.data,

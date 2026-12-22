@@ -7,7 +7,7 @@ ms.topic: concept-article
 
 # read_image 结果压缩：设计与实现
 
-`dsh-read-image-compress` 是 DSH 的一个 bundle。宿主侧监听 `tools/post-execute`，在 `read_image` 返回后替换图片引用，用 Sharp 降低分辨率与码率，并在图片下方追加一行对比描述。当前版本 0.15.0，验证环境为 DSH `0.2.1-rc.3`（`D:\SOFT\tools\dsh`）与 `web` profile。
+`dsh-read-image-compress` 是 DSH 的一个 bundle。宿主侧监听 `tools/post-execute`，在 `read_image` 返回后替换图片引用，用 Sharp 降低分辨率与码率，并在图片下方追加一行对比描述。当前版本 0.16.0，验证环境为 DSH `0.3.0-rc.2`（`D:\SOFT\tools\dsh`）与 `web` profile。
 
 插件不改工具实现，也不需要 fork `dsh-tool-fs`。`read_image` 走普通工具管线，替换结果属于官方扩展点。
 
@@ -80,7 +80,7 @@ tools/pre-execute  (allow/deny/ask)
 
 ### 附件入库规范化
 
-`normalizeImage()`（约 255–271 行）与 `canPassThroughNormalization()`（约 212–214 行）决定源图是直通还是重编码。
+`normalizeImage()` 与 `canPassThroughNormalization()`（`dsh-attachment-local/src/normalization.ts`）决定源图是直通还是重编码。
 
 源图若同时满足以下全部条件，字节原样直通：
 
@@ -91,25 +91,25 @@ tools/pre-execute  (allow/deny/ask)
 - `width*height <= normalizedImageMaxPixels`，默认 4,194,304（约 4.2 MP）；
 - 长边 `<= normalizedImageMaxDimension`，默认 8192。
 
-否则重编码。编码器按 `hasAlpha` 选格式：有 alpha 用 WebP（`effort: 0`），无 alpha 用 JPEG；质量阶梯 85 → 75 → 60，取第一个满足 `maxBytes` 的，全都不满足时取最小的那个。默认 policy 见 `dsh-attachment-local/lib/index.js` 约 895–915、973–1014 行。
+否则重编码。编码器按 `hasAlpha` 选格式：有 alpha 用 WebP（`effort: 0`），无 alpha 用 JPEG；质量阶梯 85 → 75 → 60，取第一个满足 `maxBytes` 的，全都不满足时取最小的那个。默认 limits 见 `dsh-attachment-local/src/index.ts` 与 README。
 
 > [!NOTE]
 > 一张 3.9 MB、1800×1143 的 PNG 截图满足 `3.9 MB < 4 MiB` 且 `2.06 MP < 4.2 MP`，会被原样存成 PNG。磁盘与 Web UI 拿到的就是这 3.9 MB。
 
 ### 请求投影
 
-`dsh-llm-pi-ai` 的 `prepareRequestImages()`（约 1252–1259 行）对每个 `ImageAttachmentRef` 调一次 `readImageRequest`：
+`dsh-llm-pi-ai` 的 `prepareRequestImages()` 对每个 `ImageAttachmentRef` 调一次 `readImageRequest`：
 
 ```js
 attachments.readImageRequest(ref, requestImageTarget(ref, budget), signal)
 ```
 
-`dsh-attachment-local` 的 `readRequestImageFile()` 与 `createRequestImage()`（约 802–810、865–891 行）按以下规则处理：
+DSH 0.3.0 的 `ImageRequestTarget`（`@deepseek-ai/dsh-attachment/src/types.ts`）是 `{ width, height, maxImageBytes, imageTargetBytes }`：`maxImageBytes` 是编码后的硬上限，`imageTargetBytes` 是不大于它、仅作偏好的软目标；旧的 `maxBytes` 字段已移除。`dsh-attachment-local` 的 `readRequestImageFile()` 按以下规则处理：
 
-- 若 `target.width >= ref.width && target.height >= ref.height && ref.bytes <= target.maxBytes`，原样直通；
-- 否则重编码，同样按 alpha 选 WebP 或 JPEG，质量阶梯 85/75/60；
-- 结果写入 `attachments/v1/request-images/…` 缓存，variant id 由 attachment、target 与 encoder 共同决定；
-- 最终 `userContent()`（约 1220–1246 行）把 `version.data` 转成 base64，`mimeType` 用 `version.mediaType` 发给模型。
+- 在请求尺寸上按 85/75/60 质量阶梯编码，同样按 alpha 选 WebP 或 JPEG；仅超过软目标、未超过硬上限时保留当前分辨率；
+- 最小结果仍超过 `maxImageBytes` 时，按 `max(requestImageMinShrinkFactor, sqrt(actualBytes / (requestImageByteHeadroom × maxImageBytes)))` 缩小长边并从源图重编码；1×1 仍不满足时以 `IMAGE_REQUEST_TOO_LARGE` 失败；
+- 结果写入 `<DSH_HOME>/cache/attachments/request-images/` 缓存，variant id 由 attachment、target（尺寸与两项字节限制）与 encoder 共同决定；
+- 最终 `userContent()` 把 `version.data` 转成 base64，`mimeType` 用 `version.mediaType` 发给模型。
 
 base64 会让线上字节再膨胀约 4/3。下表里的“发给模型”是编码后的原图字节，实际 HTTP body 约乘以 1.33。
 
@@ -165,7 +165,7 @@ read-image-compress/
 - `saveImage` 提交，内容寻址去重；
 - 进程内 LRU 缓存 derived ref，避免重复编码。
 
-若 Sharp 解析失败，回退到 `ctx.attachments.readImageRequest()`。此时 `format` 与 `quality` 设置被忽略（会 warn 一次），但仍会降尺寸与压缩。
+若 Sharp 解析失败，回退到 `ctx.attachments.readImageRequest()`，按 0.3.0 的 `ImageRequestTarget` 传入 `{ width, height, maxImageBytes: 预算, imageTargetBytes: 预算 }`。此时 `format` 与 `quality` 设置被忽略（会 warn 一次），但仍会降尺寸与压缩。
 
 ### 默认参数
 
@@ -507,25 +507,30 @@ bundle patch 加 profile override 后的关键值：两个模式开关都开，`
 
 ## DSH 关键源码位置
 
-下列符号与行号来自当前安装的 DSH `0.2.1-rc.3`：
+下列符号与行号来自当前安装的 DSH `0.3.0-rc.2`（`D:\SOFT\tools\dsh`，包在 `resources/app.asar/dsh/node_modules/@deepseek-ai` 下）：
 
-- `@deepseek-ai/dsh-tool-fs/lib/index.js`
-  - `applyReadImageTool`：约 984–1068 行
-  - `IMAGE_VALUE_SCHEMA` 与 `formatImageReadOutput`：约 845–959 行
-- `@deepseek-ai/dsh-tools/lib/index.js`
-  - `postExecute`：约 3599–3627 行
-  - `createSuccessResult`：约 3636–3666 行
-- `@deepseek-ai/dsh-attachment-local/lib/index.js`
-  - `canPassThroughNormalization`：约 212–214 行
-  - `normalizeImage`：约 255–271 行
-  - `readRequestImageFile` 与 `createRequestImage`：约 802–810、865–891 行
-  - 默认 limits 与 config：约 895–915、973–1014 行
-- `@deepseek-ai/dsh-llm-pi-ai/lib/index.js`
-  - `prepareRequestImages`：约 1252–1259 行
-  - `userContent` base64：约 1220–1246 行
-  - 默认 request target：约 953–957、1077–1079、1379–1384 行
-- `@deepseek-ai/dsh-repeat-tool-reminder/lib/index.js`
-  - `tools/post-execute` 现有用法：约 2247–2260 行
+- `dsh-tool-fs/src/read-image.ts`
+  - `applyReadImageTool`：291 行起，`read_image` 的注册与 `execute`（323–385 行）
+  - `imageReadContent`：203 行，把 `{ path, image }` 渲染成文本与图片两个 content 块
+  - `IMAGE_VALUE_SCHEMA`：67 行
+- `dsh-tools/src/contracts.ts`
+  - `ToolExecutionInput`：249 行（含 `signal`）
+  - `ToolExecution`：311 行
+- `dsh-tools/lib/shared-DQyaYz78.js`
+  - `postExecute`：1752–1782 行，`tools/post-execute` 瀑布与 accept/block 决策
+- `dsh-attachment/src/types.ts`
+  - `ImageRequestTarget`：142–151 行（`maxImageBytes` / `imageTargetBytes`）
+  - `RequestImageAttachment`：154–170 行
+- `dsh-attachment-local/src/request-image.ts`
+  - `requestImageVariantId`：96 行
+  - `readRequestImageFile`：221–253 行
+- `dsh-attachment-local/src/normalization.ts`
+  - `canPassThroughNormalization`：36 行、`normalizeImage`：109 行
+- `dsh-host-webserver/src/index.ts`
+  - `WebRoute`：117–125 行（`auth` 默认 `required`）
+  - `register`：520 行
+- `dsh-client-ui-plugin-manager/README.md`
+  - `plugins.bundle.config` 插槽：92–104 行（`view: 'summary' | 'page'`）
 
 ## 相关内容
 
