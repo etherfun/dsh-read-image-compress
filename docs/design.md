@@ -7,7 +7,7 @@ ms.topic: concept-article
 
 # read_image 结果压缩：设计与实现
 
-`dsh-read-image-compress` 是 DSH 的一个 bundle。宿主侧监听 `tools/post-execute`，在 `read_image` 返回后替换图片引用，用 Sharp 降低分辨率与码率，并在图片下方追加一行对比描述。当前版本 0.16.0，验证环境为 DSH `0.3.0-rc.2`（`D:\SOFT\tools\dsh`）与 `web` profile。
+`dsh-read-image-compress` 是 DSH 的一个 bundle。宿主侧监听 `tools/post-execute`，在 `read_image` 返回后替换图片引用，用 Sharp 降低分辨率与码率，并在图片下方追加一行对比描述。当前版本 0.17.0，验证环境为 DSH `0.4.0-rc.2`（`D:\SOFT\tools\dsh`）与 `web` profile；`engines.dsh` 声明为 `>=0.2.1` (0.2.1 及以上, 不设上限)。
 
 插件不改工具实现，也不需要 fork `dsh-tool-fs`。`read_image` 走普通工具管线，替换结果属于官方扩展点。
 
@@ -98,13 +98,13 @@ tools/pre-execute  (allow/deny/ask)
 
 ### 请求投影
 
-`dsh-llm-pi-ai` 的 `prepareRequestImages()` 对每个 `ImageAttachmentRef` 调一次 `readImageRequest`：
+`dsh-llm-pi-ai` 的 `context.ts`（`toPiContextWithImages()`）对每个 `ImageAttachmentRef` 调一次 `readImageRequest`：
 
 ```js
 attachments.readImageRequest(ref, requestImageTarget(ref, budget), signal)
 ```
 
-DSH 0.3.0 的 `ImageRequestTarget`（`@deepseek-ai/dsh-attachment/src/types.ts`）是 `{ width, height, maxImageBytes, imageTargetBytes }`：`maxImageBytes` 是编码后的硬上限，`imageTargetBytes` 是不大于它、仅作偏好的软目标；旧的 `maxBytes` 字段已移除。`dsh-attachment-local` 的 `readRequestImageFile()` 按以下规则处理：
+DSH 0.2.2-rc.5 起，`ImageRequestTarget`（`@deepseek-ai/dsh-attachment/src/types.ts`）是 `{ width, height, maxImageBytes, imageTargetBytes }`：`maxImageBytes` 是编码后的硬上限，`imageTargetBytes` 是不大于它、仅作偏好的软目标；旧的 `maxBytes` 字段已移除。更早的 0.2.x 仍校验 `maxBytes`，插件回退路径在收到 store 的旧字段校验错误时会自动重试旧形状。`dsh-attachment-local` 的 `readRequestImageFile()` 按以下规则处理：
 
 - 在请求尺寸上按 85/75/60 质量阶梯编码，同样按 alpha 选 WebP 或 JPEG；仅超过软目标、未超过硬上限时保留当前分辨率；
 - 最小结果仍超过 `maxImageBytes` 时，按 `max(requestImageMinShrinkFactor, sqrt(actualBytes / (requestImageByteHeadroom × maxImageBytes)))` 缩小长边并从源图重编码；1×1 仍不满足时以 `IMAGE_REQUEST_TOO_LARGE` 失败；
@@ -165,7 +165,7 @@ read-image-compress/
 - `saveImage` 提交，内容寻址去重；
 - 进程内 LRU 缓存 derived ref，避免重复编码。
 
-若 Sharp 解析失败，回退到 `ctx.attachments.readImageRequest()`，按 0.3.0 的 `ImageRequestTarget` 传入 `{ width, height, maxImageBytes: 预算, imageTargetBytes: 预算 }`。此时 `format` 与 `quality` 设置被忽略（会 warn 一次），但仍会降尺寸与压缩。
+若 Sharp 解析失败，回退到 `ctx.attachments.readImageRequest()`：先按 0.2.2-rc.5+ 的 `ImageRequestTarget` 传入 `{ width, height, maxImageBytes: 预算, imageTargetBytes: 预算 }`，若旧 store 以 `INVALID_ATTACHMENT_REF`（`Image request maxBytes ...`）拒绝该形状，则改用旧形状 `{ width, height, maxBytes: 预算 }` 重试。此时 `format` 与 `quality` 设置被忽略（会 warn 一次），但仍会降尺寸与压缩。
 
 ### 默认参数
 
@@ -217,7 +217,7 @@ read-image-compress/
 
 ### 验证覆盖
 
-`ric-test-modes.mjs` 用真实的 `sharp`（libvips 8.18.7，通过 asar 形状的 junction 让插件解析到同一份构建）跑 8 个组合，断言像素、编码格式、字节上限、PNG 逐像素一致。`ric-test-client.mjs` 断言两个复选框的位置、变灰与提示文案。`ric-test-host.mjs` 覆盖 Sharp 不可用时的 fallback 路径。
+`test/sharp-encode.test.mjs` 通过 `encodeSharpBuffer()` 注入真实 `sharp`（libvips 8.18.7），覆盖四种开关组合、四种 `format`、PNG 透明通道、质量阶梯、`maxEdge`/`maxPixels`、不放大与 `downscaleWebp: false`，并核对底部描述的字节、比例与 token 估算；找不到可 require 的 `sharp` 时整组 skip 并给出尝试过的路径。`test/compress-policy.test.mjs` 覆盖纯策略函数，`test/host-fallback.test.mjs` 覆盖 Sharp 不可用时的 fallback 路径。
 
 ## 结果描述
 
@@ -507,30 +507,33 @@ bundle patch 加 profile override 后的关键值：两个模式开关都开，`
 
 ## DSH 关键源码位置
 
-下列符号与行号来自当前安装的 DSH `0.3.0-rc.2`（`D:\SOFT\tools\dsh`，包在 `resources/app.asar/dsh/node_modules/@deepseek-ai` 下）：
+下列符号与行号来自当前安装的 DSH `0.4.0-rc.2`（`D:\SOFT\tools\dsh`，包在 `resources/app.asar/dsh/node_modules/@deepseek-ai` 下）：
 
 - `dsh-tool-fs/src/read-image.ts`
-  - `applyReadImageTool`：291 行起，`read_image` 的注册与 `execute`（323–385 行）
-  - `imageReadContent`：203 行，把 `{ path, image }` 渲染成文本与图片两个 content 块
-  - `IMAGE_VALUE_SCHEMA`：67 行
+  - `applyReadImageTool`：284 行起，`read_image` 的注册与 `execute`（310–373 行）
+  - `imageReadContent`：196 行，把 `{ path, image }` 渲染成文本与图片两个 content 块
+  - `IMAGE_VALUE_SCHEMA`：60 行
 - `dsh-tools/src/contracts.ts`
-  - `ToolExecutionInput`：249 行（含 `signal`）
-  - `ToolExecution`：311 行
-- `dsh-tools/lib/shared-DQyaYz78.js`
-  - `postExecute`：1752–1782 行，`tools/post-execute` 瀑布与 accept/block 决策
+  - `ToolExecutionInput`：252 行（含 `signal`）
+  - `ToolExecution`：321 行
+  - `PostToolDecision`：502–505 行（accept 只允许带 `content` 或 `value` 之一）
+- `dsh-tools/lib/shared-C64KO75P.js`
+  - `postExecute`：1722–1752 行，`tools/post-execute` 瀑布与 accept/block 决策
 - `dsh-attachment/src/types.ts`
-  - `ImageRequestTarget`：142–151 行（`maxImageBytes` / `imageTargetBytes`）
-  - `RequestImageAttachment`：154–170 行
+  - `ImageRequestTarget`：144–153 行（`maxImageBytes` / `imageTargetBytes`）
+  - `RequestImageAttachment`：156 行起
 - `dsh-attachment-local/src/request-image.ts`
   - `requestImageVariantId`：96 行
-  - `readRequestImageFile`：221–253 行
+  - `readRequestImageFile`：221 行起
 - `dsh-attachment-local/src/normalization.ts`
   - `canPassThroughNormalization`：36 行、`normalizeImage`：109 行
+- `dsh-llm-pi-ai/src/context.ts`
+  - `requestImageTarget`：281 行、`toPiContextWithImages` 中的 `readImageRequest` 调用：359 行
 - `dsh-host-webserver/src/index.ts`
-  - `WebRoute`：117–125 行（`auth` 默认 `required`）
-  - `register`：520 行
+  - `WebRoute`：112–120 行（`auth` 默认 `required`）
+  - `register`：515 行
 - `dsh-client-ui-plugin-manager/README.md`
-  - `plugins.bundle.config` 插槽：92–104 行（`view: 'summary' | 'page'`）
+  - `plugins.bundle.config` 插槽：97–116 行（`view: 'summary' | 'page'`）
 
 ## 相关内容
 

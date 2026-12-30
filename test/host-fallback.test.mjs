@@ -10,7 +10,7 @@ import { apply } from '../index.js'
  * encoder and the target object it sends is what a real host would validate.
  */
 
-function fakeContext() {
+function fakeContext(onRequest) {
   let listener
   const requests = []
   const saved = []
@@ -30,6 +30,7 @@ function fakeContext() {
       },
       async readImageRequest(image, target) {
         requests.push({ image, target })
+        if (onRequest !== undefined) return await onRequest(image, target)
         return { data: new Uint8Array([1, 2, 3]), mediaType: 'image/jpeg', bytes: 500000, width: 1568, height: 1045 }
       },
       async saveImage(input) {
@@ -57,16 +58,16 @@ const IMAGE = {
   name: 'large.png',
 }
 
-function readImageResult() {
+function readImageResult(image = IMAGE) {
   return {
     isError: false,
     content: [
       { type: 'text', text: '<path>C:/photos/large.png</path><type>image</type><content>' },
-      { type: 'image', attachment: { ...IMAGE } },
+      { type: 'image', attachment: { ...image } },
       { type: 'text', text: '</content>' },
     ],
     meta: { path: 'C:/photos/large.png' },
-    value: { path: 'C:/photos/large.png', image: { ...IMAGE } },
+    value: { path: 'C:/photos/large.png', image: { ...image } },
   }
 }
 
@@ -128,3 +129,47 @@ test('with the bitrate stage off the fallback ceiling is the source byte size', 
   assert.equal(target.imageTargetBytes, IMAGE.bytes)
 })
 
+test('an older store that still validates maxBytes gets the legacy target shape', async () => {
+  const harness = fakeContext(async (_image, target) => {
+    if (target.maxBytes === undefined) {
+      const error = new Error('Image request maxBytes must be a positive integer.')
+      error.code = 'INVALID_ATTACHMENT_REF'
+      throw error
+    }
+    return { data: new Uint8Array([1, 2, 3]), mediaType: 'image/jpeg', bytes: 500000, width: 1568, height: 1045 }
+  })
+  apply(harness.ctx, {})
+
+  const decision = await harness.listener(
+    { name: 'read_image', signal: new AbortController().signal },
+    readImageResult({ ...IMAGE, attachmentId: 'source-attachment-legacy' }),
+    accept,
+  )
+
+  assert.equal(harness.requests.length, 2)
+  assert.deepEqual(
+    Object.keys(harness.requests[0].target).sort(),
+    ['height', 'imageTargetBytes', 'maxImageBytes', 'width'],
+  )
+  assert.deepEqual(harness.requests[1].target, { width: 1568, height: 1045, maxBytes: 524288 })
+  assert.equal(decision.kind, 'accept')
+  assert.equal(decision.content[1].attachment.attachmentId, 'new-attachment')
+})
+
+test('a store failure that is not the legacy target error is not retried', async () => {
+  const harness = fakeContext(async () => {
+    const error = new Error('image request too large')
+    error.code = 'IMAGE_REQUEST_TOO_LARGE'
+    throw error
+  })
+  apply(harness.ctx, {})
+
+  const decision = await harness.listener(
+    { name: 'read_image', signal: new AbortController().signal },
+    readImageResult({ ...IMAGE, attachmentId: 'source-attachment-error' }),
+    accept,
+  )
+
+  assert.equal(harness.requests.length, 1)
+  assert.deepEqual(decision, { kind: 'accept' })
+})

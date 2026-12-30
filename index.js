@@ -273,6 +273,13 @@ function targetFor(image, options) {
   if (!options.compressResolution) {
     return { width: image.width, height: image.height, scale: 1, resize: false }
   }
+  // `downscaleWebp: false` keeps WebP inputs at their original raster: the flag
+  // governs only the resolution stage, so a WebP that exceeds the target is
+  // left alone there while the bitrate stage (or an explicit format change)
+  // can still act on it below.
+  if (image.mediaType === 'image/webp' && !options.downscaleWebp) {
+    return { width: image.width, height: image.height, scale: 1, resize: false }
+  }
   const longEdge = Math.max(image.width, image.height)
   const area = image.width * image.height
   const edgeScale = Math.min(1, options.maxEdge / longEdge)
@@ -304,7 +311,6 @@ function shouldSkip(image, target, hasAlpha, options) {
     // bitrate stage (or an explicit format change) can still act on the image.
     if (!options.compressBitrate) return !formatChange
     if (image.bytes < options.minBytes) return true
-    if (image.mediaType === 'image/webp' && !options.downscaleWebp) return true
     if (image.mediaType === desiredType && image.bytes <= options.maxBytes) return true
   }
   return false
@@ -366,13 +372,23 @@ async function encodeBest(base, format, plan, options) {
 async function encodeSharp(ctx, image, options, signal) {
   const stored = await ctx.attachments.readImage(image, signal)
   if (stored?.data === undefined) return { skipped: true }
-  const metadata = await sharp(stored.data).metadata()
+  return encodeSharpBuffer(sharp, stored.data, image, options)
+}
+
+/**
+ * Encode one source buffer with an injected Sharp implementation. This is the
+ * pure core of the Sharp path (`encodeSharp` only fetches the bytes from the
+ * attachment store), so tests can exercise real encoding without the host.
+ */
+async function encodeSharpBuffer(shapi, data, image, options) {
+  if (shapi === undefined) throw new Error('read-image-compress: sharp is unavailable')
+  const metadata = await shapi(data).metadata()
   const hasAlpha = metadata.hasAlpha === true
   const target = targetFor(image, options)
   if (shouldSkip(image, target, hasAlpha, options)) return { skipped: true }
 
   const format = formatFor(hasAlpha, options, image.mediaType)
-  let base = sharp(stored.data, { failOn: 'error', limitInputPixels: false })
+  let base = shapi(data, { failOn: 'error', limitInputPixels: false })
     .rotate()
     .toColourspace('srgb')
   if (target.resize) {
@@ -384,6 +400,37 @@ async function encodeSharp(ctx, image, options, signal) {
   return best === undefined ? { skipped: true } : { encoded: best }
 }
 
+/**
+ * Ask the attachment store for one request-sized version of an image.
+ *
+ * DSH 0.2.2-rc.5 replaced `ImageRequestTarget.maxBytes` with a hard
+ * `maxImageBytes` plus a preferred `imageTargetBytes`. The package accepts
+ * every DSH release from 0.2.1 onward, so try the current contract first and retry with
+ * the legacy `maxBytes` field only when an older store rejects the new one
+ * with the exact validation message it emits for that missing field.
+ */
+async function requestImageVersion(ctx, image, target, ceiling, signal) {
+  try {
+    return await ctx.attachments.readImageRequest(image, {
+      width: target.width,
+      height: target.height,
+      maxImageBytes: ceiling,
+      imageTargetBytes: ceiling,
+    }, signal)
+  } catch (error) {
+    if (signal?.aborted === true) throw error
+    const legacyTargetRejected = error?.code === 'INVALID_ATTACHMENT_REF'
+      && typeof error?.message === 'string'
+      && error.message.includes('Image request maxBytes')
+    if (!legacyTargetRejected) throw error
+    return await ctx.attachments.readImageRequest(image, {
+      width: target.width,
+      height: target.height,
+      maxBytes: ceiling,
+    }, signal)
+  }
+}
+
 async function encodeFallback(ctx, image, options, signal) {
   const target = targetFor(image, options)
   // The store encoder takes a hard ceiling and a preferred target, both in
@@ -392,15 +439,7 @@ async function encodeFallback(ctx, image, options, signal) {
   const ceiling = options.compressBitrate
     ? Math.min(options.maxBytes, Math.max(1, image.bytes - 1))
     : Math.max(1, image.bytes)
-  // DSH 0.3.0 (`ImageRequestTarget`) replaced `maxBytes` with a hard
-  // `maxImageBytes` plus the preferred `imageTargetBytes`; both are used at the
-  // same ceiling so a request version never exceeds the configured byte budget.
-  const version = await ctx.attachments.readImageRequest(image, {
-    width: target.width,
-    height: target.height,
-    maxImageBytes: ceiling,
-    imageTargetBytes: ceiling,
-  }, signal)
+  const version = await requestImageVersion(ctx, image, target, ceiling, signal)
   if (version === undefined || !isPositiveInteger(version.bytes)) return undefined
   return {
     data: version.data,
@@ -1148,6 +1187,20 @@ function installPreview(ctx, rawConfig) {
 }
 
 //#endregion
+
+// Pure policy helpers, exported for the unit tests. The plugin entry point is
+// `apply`; these do not touch Sharp, the attachment store, or the host.
+export {
+  targetFor,
+  shouldSkip,
+  formatFor,
+  encodePlan,
+  summaryLine,
+  normalizeConfig,
+  encodeBest,
+  encodeSharpBuffer,
+  estimateTokens,
+}
 
 export function apply(ctx, rawConfig) {
   // Validate once so a broken profile row fails loudly at activation. The

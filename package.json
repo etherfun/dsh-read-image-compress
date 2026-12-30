@@ -1,6 +1,6 @@
 {
   "name": "dsh-read-image-compress",
-  "version": "0.16.0",
+  "version": "0.17.0",
   "description": "Compress read_image results before they enter the session: switch pixel downscaling and quality/byte compression on independently, choose JPEG/WebP/PNG, tune it from the Plugins page, and print an original/compressed/ratio footer under the image. | read_image 结果压缩：分辨率与码率两个开关独立生效，可选 JPEG/WebP/PNG，在插件页调参，并在图片下方标注原图、压缩后与压缩比。",
   "type": "module",
   "main": "index.js",
@@ -48,7 +48,7 @@
   ],
   "engines": {
     "node": ">=22.13",
-    "dsh": "^0.3.0-rc.2"
+    "dsh": ">=0.2.1"
   },
   "dsh": {
     "bundle": {
